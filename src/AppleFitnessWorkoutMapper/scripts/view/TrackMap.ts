@@ -61,18 +61,21 @@ export class TrackMap {
 
         const bounds = new google.maps.LatLngBounds();
 
-        const polyPaths: google.maps.LatLng[] = [];
-
         this.paths.forEach((path) => {
-            path.getPoints().forEach((point) => {
-                bounds.extend(point);
-                polyPaths.push(point);
-            });
+            bounds.union(path.getBounds());
         });
 
         this.map.fitBounds(bounds, 25);
 
         if (showPolygon) {
+            const polyPaths: google.maps.LatLng[] = [];
+
+            this.paths.forEach((path) => {
+                path.getPoints().forEach((point) => {
+                    polyPaths.push(point);
+                });
+            });
+
             const red: string = '#FF0000';
             this.polygon = new google.maps.Polygon({
                 fillColor: red,

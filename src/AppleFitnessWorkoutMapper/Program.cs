@@ -182,14 +182,14 @@ static void RunApplication(string[] args)
 
     var api = app.MapGroup("/api/tracks");
 
-    api.MapGet(string.Empty, static async (
+    api.MapGet(string.Empty, static (
         TrackService service,
         DateTimeOffset? notBefore,
         DateTimeOffset? notAfter,
         CancellationToken cancellationToken) =>
     {
-        var tracks = await service.GetTracksAsync(notBefore, notAfter, cancellationToken);
-        return Results.Json(tracks, ApplicationJsonSerializerContext.Default.ListTrack);
+        var tracks = service.GetTracksAsync(notBefore, notAfter, cancellationToken);
+        return Results.Json(tracks, ApplicationJsonSerializerContext.Default.IAsyncEnumerableTrack);
     });
 
     api.MapGet("/count", static async (TrackService service, CancellationToken cancellationToken) =>

@@ -70,13 +70,129 @@ public class TrackParserTests(ITestOutputHelper outputHelper)
         point.Timestamp.ShouldBe(new DateTimeOffset(2021, 05, 05, 11, 45, 12, TimeSpan.Zero));
     }
 
-    private TrackParser CreateTarget()
+    [Fact]
+    public async Task Ignores_Invalid_Tracks_And_Points()
+    {
+        // Arrange
+        var directory = Directory.CreateTempSubdirectory("track-parser-tests-");
+
+        try
+        {
+            const string Header = """
+                <?xml version="1.0" encoding="UTF-8"?>
+                <gpx version="1.1" creator="Tests" xmlns="http://www.topografix.com/GPX/1/1" xmlns:other="https://example.com/other">
+                """;
+
+            string valid = Header + """
+                  <metadata><name>Not the track name</name><time>2021-01-01T00:00:00Z</time></metadata>
+                  <trk>
+                    <name>Morning <![CDATA[Run]]></name>
+                    <trkseg>
+                      <trkpt lon="not-a-number" lat="1.5"><time>2021-05-06T07:00:00Z</time></trkpt>
+                      <trkpt lon="-0.5" lat="not-a-number"><time>2021-05-06T07:00:01Z</time></trkpt>
+                      <trkpt lon="-0.5" lat="1.5"><time>not-a-time</time></trkpt>
+                      <trkpt lon="-0.5" lat="1.5"><ele>1</ele></trkpt>
+                      <trkpt lon="-0.5" lat="1.5"><time/></trkpt>
+                      <trkpt lon="-0.5" lat="1.5"/>
+                      <trkpt lat="1.5"><time>2021-05-06T07:00:02Z</time></trkpt>
+                      <trkpt lon="-0.5" lat="1.5">
+                        <other:time>2020-01-01T00:00:00Z</other:time>
+                        <name>Not the track name either</name>
+                        <time>
+                          2021-05-06T08:00:03+01:00
+                        </time>
+                        <time>2022-02-02T02:02:02Z</time>
+                      </trkpt>
+                    </trkseg>
+                    <trkpt lon="9" lat="9"><time>2021-05-06T07:00:04Z</time></trkpt>
+                    <trkseg/>
+                    <trkseg>
+                      <trkpt lon="-0.25" lat="1.75"><time>2021-05-06T07:00:05Z</time></trkpt>
+                    </trkseg>
+                  </trk>
+                  <trkseg>
+                    <trkpt lon="8" lat="8"><time>2021-05-06T07:00:06Z</time></trkpt>
+                  </trkseg>
+                </gpx>
+                """;
+
+            string unnamed = Header + """
+                  <trk>
+                    <trkseg>
+                      <trkpt lon="2.5" lat="3.5"><time>2021-05-07T07:00:00Z</time></trkpt>
+                    </trkseg>
+                  </trk>
+                </gpx>
+                """;
+
+            string truncated = Header + """
+                  <trk>
+                    <name>Truncated</name>
+                    <trkseg>
+                      <trkpt lon="-0.5" lat="1.5"><time>2021-05-08T07:00:00Z</time></trkpt>
+                """;
+
+            string noPoints = Header + """
+                  <trk><name>No points</name><trkseg></trkseg></trk>
+                </gpx>
+                """;
+
+            await WriteAsync("valid.gpx", valid);
+            await WriteAsync("unnamed.gpx", unnamed);
+            await WriteAsync("truncated.gpx", truncated);
+            await WriteAsync("no-points.gpx", noPoints);
+            await WriteAsync("empty.gpx", string.Empty);
+            await WriteAsync("ignored.txt", "Not a GPX file");
+
+            var target = CreateTarget(directory.FullName);
+
+            // Act
+            var actual = await target.GetTracksAsync(TestContext.Current.CancellationToken);
+
+            // Assert
+            actual.ShouldNotBeNull();
+            actual.Count.ShouldBe(2);
+
+            var track = actual[0];
+
+            track.Name.ShouldBe("Morning Run");
+            track.Timestamp.ShouldBe(new DateTimeOffset(2021, 05, 06, 07, 00, 03, TimeSpan.Zero));
+            track.Points.Count.ShouldBe(2);
+
+            track.Points[0].Latitude.ShouldBe(1.5);
+            track.Points[0].Longitude.ShouldBe(-0.5);
+            track.Points[0].Timestamp.ShouldBe(new DateTimeOffset(2021, 05, 06, 07, 00, 03, TimeSpan.Zero));
+
+            track.Points[1].Latitude.ShouldBe(1.75);
+            track.Points[1].Longitude.ShouldBe(-0.25);
+            track.Points[1].Timestamp.ShouldBe(new DateTimeOffset(2021, 05, 06, 07, 00, 05, TimeSpan.Zero));
+
+            track = actual[1];
+
+            track.Name.ShouldBe(string.Empty);
+            track.Timestamp.ShouldBe(new DateTimeOffset(2021, 05, 07, 07, 00, 00, TimeSpan.Zero));
+            track.Points.Count.ShouldBe(1);
+
+            track.Points[0].Latitude.ShouldBe(3.5);
+            track.Points[0].Longitude.ShouldBe(2.5);
+            track.Points[0].Timestamp.ShouldBe(new DateTimeOffset(2021, 05, 07, 07, 00, 00, TimeSpan.Zero));
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
+
+        async Task WriteAsync(string fileName, string content)
+            => await File.WriteAllTextAsync(Path.Combine(directory.FullName, fileName), content, TestContext.Current.CancellationToken);
+    }
+
+    private TrackParser CreateTarget(string? dataDirectory = null)
     {
         string? thisDirectory = Path.GetDirectoryName(GetType().Assembly.Location);
 
         var application = new ApplicationOptions()
         {
-            DataDirectory = Path.Combine(thisDirectory!, "App_Data"),
+            DataDirectory = dataDirectory ?? Path.Combine(thisDirectory!, "App_Data"),
         };
 
         var options = Microsoft.Extensions.Options.Options.Create(application);

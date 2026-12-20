@@ -14,8 +14,6 @@ public sealed partial class TrackImporter(
 {
     public async Task<int> ImportTracksAsync(CancellationToken cancellationToken = default)
     {
-        var tracks = await parser.GetTracksAsync(cancellationToken);
-
         Log.DeletingDatabase(logger);
 
         await context.Database.EnsureDeletedAsync(cancellationToken);
@@ -26,45 +24,69 @@ public sealed partial class TrackImporter(
         await context.Database.EnsureCreatedAsync(cancellationToken);
 
         Log.CreatedDatabase(logger);
-        Log.ImportingTracks(logger, tracks.Count);
+        Log.ImportingTracks(logger);
 
         var stopwatch = Stopwatch.StartNew();
 
-        foreach (var track in tracks)
+        int count = 0;
+        bool autoDetectChanges = context.ChangeTracker.AutoDetectChangesEnabled;
+
+        try
         {
-            var trackDB = new Track()
+            // Only new entities are ever added, so there are no changes to detect
+            context.ChangeTracker.AutoDetectChangesEnabled = false;
+
+            // Use a single transaction so the import is atomic and is only flushed to disk once
+            await using var transaction = await context.Database.BeginTransactionAsync(cancellationToken);
+
+            await foreach (var track in parser.EnumerateTracksAsync(cancellationToken))
             {
-                Name = track.Name,
-                Timestamp = track.Timestamp.UtcDateTime,
-            };
-
-            trackDB = (await context.Tracks.AddAsync(trackDB, cancellationToken)).Entity;
-
-            var points = new List<TrackPoint>(track.Points.Count);
-
-            foreach (var point in track.Points)
-            {
-                var pointDB = new TrackPoint()
+                // Use time-ordered identifiers so that new rows are appended to the end of the primary
+                // key indexes, rather than being inserted at random locations as the tables grow in size.
+                var trackDB = new Track()
                 {
-                    Latitude = point.Latitude,
-                    Longitude = point.Longitude,
-                    Timestamp = point.Timestamp.UtcDateTime,
-                    TrackId = trackDB.Id,
+                    Id = Guid.CreateVersion7(),
+                    Name = track.Name,
+                    Timestamp = track.Timestamp.UtcDateTime,
                 };
 
-                points.Add(pointDB);
+                context.Tracks.Add(trackDB);
+
+                foreach (var point in track.Points)
+                {
+                    var pointDB = new TrackPoint()
+                    {
+                        Id = Guid.CreateVersion7(),
+                        Latitude = point.Latitude,
+                        Longitude = point.Longitude,
+                        Timestamp = point.Timestamp.UtcDateTime,
+                        TrackId = trackDB.Id,
+                    };
+
+                    context.TrackPoints.Add(pointDB);
+                }
+
+                // Save each track as it is parsed and then stop tracking its entities so
+                // that only the points for a single track are held in memory at any one time.
+                await context.SaveChangesAsync(cancellationToken);
+                context.ChangeTracker.Clear();
+
+                count++;
             }
 
-            await context.TrackPoints.AddRangeAsync(points, cancellationToken);
+            await transaction.CommitAsync(cancellationToken);
         }
-
-        await context.SaveChangesAsync(cancellationToken);
+        finally
+        {
+            context.ChangeTracker.Clear();
+            context.ChangeTracker.AutoDetectChangesEnabled = autoDetectChanges;
+        }
 
         stopwatch.Stop();
 
-        Log.ImportedTracks(logger, tracks.Count, stopwatch.Elapsed);
+        Log.ImportedTracks(logger, count, stopwatch.Elapsed);
 
-        return tracks.Count;
+        return count;
     }
 
     private static partial class Log
@@ -81,8 +103,8 @@ public sealed partial class TrackImporter(
         [LoggerMessage(11, LogLevel.Information, "Created new database.")]
         public static partial void CreatedDatabase(ILogger logger);
 
-        [LoggerMessage(12, LogLevel.Information, "Importing {Count} track(s) to database.")]
-        public static partial void ImportingTracks(ILogger logger, int count);
+        [LoggerMessage(12, LogLevel.Information, "Importing tracks to database.")]
+        public static partial void ImportingTracks(ILogger logger);
 
         [LoggerMessage(13, LogLevel.Information, "Imported {Count} track(s) to database in {Elapsed}.")]
         public static partial void ImportedTracks(ILogger logger, int count, TimeSpan elapsed);

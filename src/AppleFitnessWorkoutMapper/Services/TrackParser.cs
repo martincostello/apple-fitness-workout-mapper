@@ -80,14 +80,17 @@ public sealed partial class TrackParser(
     {
         var result = new Track();
 
+        // Only invalid XML causes the file to be ignored. Any failure to open or read
+        // the file is not handled so that an import does not silently skip any tracks.
+        using var stream = new FileStream(fileName, FileStreamOptions);
+
         try
         {
-            using var stream = new FileStream(fileName, FileStreamOptions);
             using var reader = XmlReader.Create(stream, ReaderSettings);
 
             await ReadTrackAsync(reader, fileName, result, cancellationToken);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (XmlException ex)
         {
             Log.TrackXmlLoadFailed(logger, ex, fileName);
             return null;
@@ -143,6 +146,8 @@ public sealed partial class TrackParser(
 
         while (await reader.ReadAsync())
         {
+            cancellationToken.ThrowIfCancellationRequested();
+
             var nodeType = reader.NodeType;
 
             // Any elements nested within an element being read as text are ignored
@@ -152,8 +157,6 @@ public sealed partial class TrackParser(
                 {
                     if (IsElement(trk))
                     {
-                        cancellationToken.ThrowIfCancellationRequested();
-
                         hasName = false;
                         result.Name = string.Empty;
 

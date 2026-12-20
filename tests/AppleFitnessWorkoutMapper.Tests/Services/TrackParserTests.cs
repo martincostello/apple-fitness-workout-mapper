@@ -2,11 +2,27 @@
 // Licensed under the Apache 2.0 license. See the LICENSE file in the project root for full license information.
 
 using MartinCostello.AppleFitnessWorkoutMapper.Models;
+using Microsoft.Extensions.Logging;
 
 namespace MartinCostello.AppleFitnessWorkoutMapper.Services;
 
 public class TrackParserTests(ITestOutputHelper outputHelper)
 {
+    private const string ValidTrack = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <gpx version="1.1" creator="Tests" xmlns="http://www.topografix.com/GPX/1/1">
+          <trk>
+            <name>Track</name>
+            <trkseg>
+              <trkpt lon="-0.5" lat="1.5"><time>2021-05-06T07:00:00Z</time></trkpt>
+              <trkpt lon="-0.5" lat="1.5"><time>not-a-time</time></trkpt>
+              <trkpt lon="-0.5" lat="1.5"><time>2021-05-06T07:00:02Z</time></trkpt>
+              <trkpt lon="-0.5" lat="1.5"><time>2021-05-06T07:00:03Z</time></trkpt>
+            </trkseg>
+          </trk>
+        </gpx>
+        """;
+
     [Fact]
     public async Task Can_Parse_Track_Points_From_Disk()
     {
@@ -186,6 +202,74 @@ public class TrackParserTests(ITestOutputHelper outputHelper)
             => await File.WriteAllTextAsync(Path.Combine(directory.FullName, fileName), content, TestContext.Current.CancellationToken);
     }
 
+    [Fact]
+    public async Task Throws_If_Track_Cannot_Be_Opened()
+    {
+        // Arrange
+        var cancellationToken = TestContext.Current.CancellationToken;
+        var directory = Directory.CreateTempSubdirectory("track-parser-tests-");
+
+        try
+        {
+            string fileName = Path.Combine(directory.FullName, "locked.gpx");
+            await File.WriteAllTextAsync(fileName, ValidTrack, cancellationToken);
+
+            var target = CreateTarget(directory.FullName);
+
+            // Act and Assert
+            await using (new FileStream(fileName, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+                await Should.ThrowAsync<IOException>(() => target.GetTracksAsync(cancellationToken));
+            }
+
+            // Act
+            var actual = await target.GetTracksAsync(cancellationToken);
+
+            // Assert
+            actual.ShouldHaveSingleItem().Points.Count.ShouldBe(3);
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task Stops_Parsing_Track_When_Cancelled()
+    {
+        // Arrange
+        var directory = Directory.CreateTempSubdirectory("track-parser-tests-");
+
+        try
+        {
+            await File.WriteAllTextAsync(
+                Path.Combine(directory.FullName, "track.gpx"),
+                ValidTrack,
+                TestContext.Current.CancellationToken);
+
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+
+            // Cancel part-way through the file when the invalid point is logged
+            var logger = new CallbackLogger((level) =>
+            {
+                if (level is LogLevel.Warning)
+                {
+                    cts.Cancel();
+                }
+            });
+
+            var options = Microsoft.Extensions.Options.Options.Create(new ApplicationOptions() { DataDirectory = directory.FullName });
+            var target = new TrackParser(options, logger);
+
+            // Act and Assert
+            await Should.ThrowAsync<OperationCanceledException>(() => target.GetTracksAsync(cts.Token));
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
+    }
+
     private TrackParser CreateTarget(string? dataDirectory = null)
     {
         string? thisDirectory = Path.GetDirectoryName(GetType().Assembly.Location);
@@ -199,5 +283,20 @@ public class TrackParserTests(ITestOutputHelper outputHelper)
         var logger = outputHelper.ToLogger<TrackParser>();
 
         return new TrackParser(options, logger);
+    }
+
+    private sealed class CallbackLogger(Action<LogLevel> callback) : ILogger<TrackParser>
+    {
+        public IDisposable? BeginScope<TState>(TState state)
+            where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(
+            LogLevel logLevel,
+            EventId eventId,
+            TState state,
+            Exception? exception,
+            Func<TState, Exception?, string> formatter) => callback(logLevel);
     }
 }

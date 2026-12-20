@@ -1,8 +1,8 @@
 ﻿// Copyright (c) Martin Costello, 2021. All rights reserved.
 // Licensed under the Apache 2.0 license. See the LICENSE file in the project root for full license information.
 
-using System.Diagnostics.CodeAnalysis;
-using System.Xml.Linq;
+using System.Runtime.CompilerServices;
+using System.Xml;
 using MartinCostello.AppleFitnessWorkoutMapper.Models;
 using Microsoft.Extensions.Options;
 
@@ -12,17 +12,48 @@ public sealed partial class TrackParser(
     IOptions<ApplicationOptions> options,
     ILogger<TrackParser> logger)
 {
-    private static readonly XNamespace XS = "http://www.topografix.com/GPX/1/1";
+    private const string GpxNamespace = "http://www.topografix.com/GPX/1/1";
+
+    private static readonly FileStreamOptions FileStreamOptions = new()
+    {
+        Access = FileAccess.Read,
+        Mode = FileMode.Open,
+        Options = FileOptions.Asynchronous | FileOptions.SequentialScan,
+        Share = FileShare.Read,
+    };
+
+    private static readonly XmlReaderSettings ReaderSettings = new()
+    {
+        Async = true,
+        DtdProcessing = DtdProcessing.Ignore,
+        IgnoreComments = true,
+        IgnoreProcessingInstructions = true,
+        IgnoreWhitespace = true,
+    };
 
     private readonly ApplicationOptions _options = options.Value;
 
     public async Task<IList<Track>> GetTracksAsync(CancellationToken cancellationToken = default)
     {
+        var result = new List<Track>();
+
+        await foreach (var track in EnumerateTracksAsync(cancellationToken))
+        {
+            result.Add(track);
+        }
+
+        result.Sort(static (x, y) => x.Timestamp.CompareTo(y.Timestamp));
+
+        return result;
+    }
+
+    public async IAsyncEnumerable<Track> EnumerateTracksAsync([EnumeratorCancellation] CancellationToken cancellationToken = default)
+    {
         string path = _options.DataDirectory;
 
         Log.ParsingTrackData(logger, path);
 
-        var result = new List<Track>();
+        int count = 0;
 
         foreach (string fileName in Directory.EnumerateFiles(path, "*.gpx"))
         {
@@ -32,95 +63,37 @@ public sealed partial class TrackParser(
 
             if (track is not null)
             {
-                result.Add(track);
+                count++;
+                yield return track;
             }
         }
 
-        result.Sort((x, y) => x.Timestamp.CompareTo(y.Timestamp));
-
-        Log.ParsedTrackData(logger, result.Count, path);
-
-        return result;
+        Log.ParsedTrackData(logger, count, path);
     }
 
-    private static bool TryParseTimestamp(XElement? element, [NotNullWhen(true)] out DateTimeOffset? value)
-    {
-        value = null;
-
-        if (element is null)
-        {
-            return false;
-        }
-
-        if (!DateTimeOffset.TryParse(element.Value, CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal, out var timestamp))
-        {
-            return false;
-        }
-
-        value = timestamp;
-        return true;
-    }
+    private static bool TryParseTimestamp(string? value, out DateTimeOffset timestamp)
+        => DateTimeOffset.TryParse(value, CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal, out timestamp);
 
     private async Task<Track?> TryLoadTrackAsync(
         string fileName,
         CancellationToken cancellationToken)
     {
-        using var stream = File.OpenRead(fileName);
+        var result = new Track();
 
-        XElement root;
+        // Only invalid XML causes the file to be ignored. Any failure to open or read
+        // the file is not handled so that an import does not silently skip any tracks.
+        using var stream = new FileStream(fileName, FileStreamOptions);
 
         try
         {
-            root = await XElement.LoadAsync(stream, LoadOptions.None, cancellationToken);
+            using var reader = XmlReader.Create(stream, ReaderSettings);
+
+            await ReadTrackAsync(reader, fileName, result, cancellationToken);
         }
-        catch (Exception ex)
+        catch (XmlException ex)
         {
             Log.TrackXmlLoadFailed(logger, ex, fileName);
             return null;
-        }
-
-        var result = new Track();
-
-        foreach (var track in root.Descendants(XS + "trk"))
-        {
-            result.Name = track.Descendants(XS + "name").FirstOrDefault()?.Value ?? string.Empty;
-
-            foreach (var segmentNodes in track.Descendants(XS + "trkseg"))
-            {
-                foreach (var pointNode in segmentNodes.Descendants(XS + "trkpt"))
-                {
-                    string? longitudeString = pointNode.Attribute("lon")?.Value;
-                    string? latitudeString = pointNode.Attribute("lat")?.Value;
-
-                    if (!double.TryParse(longitudeString, NumberStyles.Number, CultureInfo.InvariantCulture, out double longitude))
-                    {
-                        Log.IgnoringInvalidLongitude(logger, longitudeString, fileName);
-                        continue;
-                    }
-
-                    if (!double.TryParse(latitudeString, NumberStyles.Number, CultureInfo.InvariantCulture, out double latitude))
-                    {
-                        Log.IgnoringInvalidLatitude(logger, latitudeString, fileName);
-                        continue;
-                    }
-
-                    if (!TryParseTimestamp(pointNode.Descendants(XS + "time").FirstOrDefault(), out var timestamp) ||
-                        timestamp is null)
-                    {
-                        Log.IgnoringInvalidTimestamp(logger, fileName);
-                        continue;
-                    }
-
-                    var point = new TrackPoint()
-                    {
-                        Latitude = latitude,
-                        Longitude = longitude,
-                        Timestamp = timestamp.Value,
-                    };
-
-                    result.Points.Add(point);
-                }
-            }
         }
 
         if (result.Points.Count < 1)
@@ -138,6 +111,192 @@ public sealed partial class TrackParser(
             fileName);
 
         return result;
+    }
+
+    private async Task ReadTrackAsync(
+        XmlReader reader,
+        string fileName,
+        Track result,
+        CancellationToken cancellationToken)
+    {
+        // Atomize the names of interest so that they can be compared by reference
+        var nameTable = reader.NameTable;
+        string gpx = nameTable.Add(GpxNamespace);
+        string trk = nameTable.Add("trk");
+        string name = nameTable.Add("name");
+        string trkseg = nameTable.Add("trkseg");
+        string trkpt = nameTable.Add("trkpt");
+        string time = nameTable.Add("time");
+
+        const int None = -1;
+
+        int trackDepth = None;
+        int segmentDepth = None;
+        int pointDepth = None;
+        int textDepth = None;
+
+        bool hasName = false;
+        bool hasTime = false;
+        bool textIsName = false;
+
+        string? text = null;
+        string? longitude = null;
+        string? latitude = null;
+        string? timestamp = null;
+
+        while (await reader.ReadAsync())
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            var nodeType = reader.NodeType;
+
+            // Any elements nested within an element being read as text are ignored
+            if (nodeType is XmlNodeType.Element && textDepth is None)
+            {
+                if (trackDepth is None)
+                {
+                    if (IsElement(trk))
+                    {
+                        hasName = false;
+                        result.Name = string.Empty;
+
+                        if (!reader.IsEmptyElement)
+                        {
+                            trackDepth = reader.Depth;
+                        }
+                    }
+                }
+                else if (!hasName && IsElement(name))
+                {
+                    hasName = true;
+                    BeginText(isName: true);
+                }
+                else if (pointDepth is not None)
+                {
+                    if (!hasTime && IsElement(time))
+                    {
+                        hasTime = true;
+                        BeginText(isName: false);
+                    }
+                }
+                else if (segmentDepth is None)
+                {
+                    if (IsElement(trkseg) && !reader.IsEmptyElement)
+                    {
+                        segmentDepth = reader.Depth;
+                    }
+                }
+                else if (IsElement(trkpt))
+                {
+                    bool isEmpty = reader.IsEmptyElement;
+                    int depth = reader.Depth;
+
+                    longitude = reader.GetAttribute("lon");
+                    latitude = reader.GetAttribute("lat");
+                    timestamp = null;
+                    hasTime = false;
+
+                    if (isEmpty)
+                    {
+                        AddPoint();
+                    }
+                    else
+                    {
+                        pointDepth = depth;
+                    }
+                }
+            }
+            else if (nodeType is XmlNodeType.EndElement)
+            {
+                int depth = reader.Depth;
+
+                if (depth == textDepth)
+                {
+                    EndText();
+                }
+                else if (depth == pointDepth)
+                {
+                    pointDepth = None;
+                    AddPoint();
+                }
+                else if (depth == segmentDepth)
+                {
+                    segmentDepth = None;
+                }
+                else if (depth == trackDepth)
+                {
+                    trackDepth = None;
+                }
+            }
+            else if (textDepth is not None &&
+                     nodeType is XmlNodeType.Text or XmlNodeType.CDATA or XmlNodeType.SignificantWhitespace)
+            {
+                string value = await reader.GetValueAsync();
+                text = text is null ? value : text + value;
+            }
+        }
+
+        bool IsElement(string localName)
+            => ReferenceEquals(reader.LocalName, localName) && ReferenceEquals(reader.NamespaceURI, gpx);
+
+        void BeginText(bool isName)
+        {
+            text = null;
+            textIsName = isName;
+
+            if (reader.IsEmptyElement)
+            {
+                EndText();
+            }
+            else
+            {
+                textDepth = reader.Depth;
+            }
+        }
+
+        void EndText()
+        {
+            textDepth = None;
+
+            if (textIsName)
+            {
+                result.Name = text ?? string.Empty;
+            }
+            else
+            {
+                timestamp = text ?? string.Empty;
+            }
+
+            text = null;
+        }
+
+        void AddPoint()
+        {
+            if (!double.TryParse(longitude, NumberStyles.Number, CultureInfo.InvariantCulture, out double longitudeValue))
+            {
+                Log.IgnoringInvalidLongitude(logger, longitude, fileName);
+                return;
+            }
+
+            if (!double.TryParse(latitude, NumberStyles.Number, CultureInfo.InvariantCulture, out double latitudeValue))
+            {
+                Log.IgnoringInvalidLatitude(logger, latitude, fileName);
+                return;
+            }
+
+            if (!TryParseTimestamp(timestamp, out var timestampValue))
+            {
+                Log.IgnoringInvalidTimestamp(logger, fileName);
+                return;
+            }
+
+            result.Points.Add(new()
+            {
+                Latitude = latitudeValue,
+                Longitude = longitudeValue,
+                Timestamp = timestampValue,
+            });
+        }
     }
 
     private static partial class Log

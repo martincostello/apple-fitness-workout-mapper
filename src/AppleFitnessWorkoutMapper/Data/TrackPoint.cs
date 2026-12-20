@@ -6,8 +6,7 @@ using Microsoft.EntityFrameworkCore;
 
 namespace MartinCostello.AppleFitnessWorkoutMapper.Data;
 
-[Index(nameof(Timestamp))]
-[Index(nameof(TrackId))]
+[Index(nameof(TrackId), nameof(Timestamp))]
 public class TrackPoint
 {
     [Key]

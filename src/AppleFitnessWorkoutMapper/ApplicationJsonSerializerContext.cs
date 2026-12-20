@@ -8,7 +8,7 @@ using MartinCostello.AppleFitnessWorkoutMapper.Models;
 namespace MartinCostello.AppleFitnessWorkoutMapper;
 
 [ExcludeFromCodeCoverage]
-[JsonSerializable(typeof(List<Track>))]
+[JsonSerializable(typeof(IAsyncEnumerable<Track>))]
 [JsonSerializable(typeof(TrackCount))]
 [JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase)]
 internal sealed partial class ApplicationJsonSerializerContext : JsonSerializerContext;

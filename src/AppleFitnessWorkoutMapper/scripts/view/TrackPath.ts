@@ -51,19 +51,22 @@ export class TrackPath {
     private readonly map: TrackMap;
     private readonly panel: Element;
     private readonly route: google.maps.Polyline;
-    private readonly track: Track;
+    private readonly name: string;
 
+    private readonly distanceInMeters: number;
     private readonly displayDistance: string;
     private readonly displayDuration: string;
 
     private expanded: boolean = false;
     private highlighted: boolean = false;
     private visible: boolean;
+    private bounds: google.maps.LatLngBounds | null = null;
 
     constructor(container: Element, track: Track, map: TrackMap, useMiles: boolean) {
         this.map = map;
-        this.track = track;
-        this.route = this.createRoute();
+        this.name = track.name;
+        this.route = this.createRoute(track);
+        this.distanceInMeters = google.maps.geometry.spherical.computeLength(this.route.getPath());
         this.visible = true;
 
         this.container = container;
@@ -136,8 +139,19 @@ export class TrackPath {
         });
     }
 
+    getBounds(): google.maps.LatLngBounds {
+        if (this.bounds === null) {
+            const bounds = new google.maps.LatLngBounds();
+            this.getPoints().forEach((point) => {
+                bounds.extend(point);
+            });
+            this.bounds = bounds;
+        }
+        return this.bounds;
+    }
+
     getDistanceInMeters(): number {
-        return google.maps.geometry.spherical.computeLength(this.route.getPath());
+        return this.distanceInMeters;
     }
 
     getDistanceInPreferredUnits(useMiles: boolean): number {
@@ -149,14 +163,8 @@ export class TrackPath {
         }
     }
 
-    getPoints(): google.maps.LatLng[] {
-        const result: google.maps.LatLng[] = [];
-
-        this.track.points.forEach((point) => {
-            result.push(new google.maps.LatLng(point.latitude, point.longitude));
-        });
-
-        return result;
+    getPoints(): readonly google.maps.LatLng[] {
+        return this.route.getPath().getArray();
     }
 
     hidePath() {
@@ -183,24 +191,18 @@ export class TrackPath {
         });
     }
 
-    private createRoute(): google.maps.Polyline {
+    private createRoute(track: Track): google.maps.Polyline {
         const route = new google.maps.Polyline({
             geodesic: true,
             icons: ['10%', '20%', '30%', '40%', '50%', '60%', '70%', '80%', '90%'].map((percent) => ({
                 icon: { path: google.maps.SymbolPath.FORWARD_CLOSED_ARROW },
                 offset: percent,
             })),
-            path: [],
+            path: track.points.map((point) => new google.maps.LatLng(point.latitude, point.longitude)),
             strokeColor: TrackPath.red,
             strokeOpacity: 1.0,
             strokeWeight: 1,
             zIndex: 0,
-        });
-
-        const path = route.getPath();
-
-        this.track.points.forEach((point) => {
-            path.push(new google.maps.LatLng(point.latitude, point.longitude));
         });
 
         const googleMap = this.map.getMap();
@@ -213,7 +215,7 @@ export class TrackPath {
         google.maps.event.addListener(route, 'mouseover', (e: any) => {
             this.highlightIfNotAlready();
 
-            const infoWindowContent = createInfoWindowContent(this.track.name, this.displayDuration, this.displayDistance, document);
+            const infoWindowContent = createInfoWindowContent(this.name, this.displayDuration, this.displayDistance, document);
 
             infoWindow.setContent(infoWindowContent);
             infoWindow.setPosition(e.latLng);
